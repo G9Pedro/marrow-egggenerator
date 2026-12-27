@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "GGG",
+    "EWE",
+    "IDI"
+  ],
+  "key": {
+    "G": "minecraft:glass",
+    "E": "minecraft:egg",
+    "W": "minecraft:wheat_seeds",
+    "I": "minecraft:iron_ingot",
+    "D": "minecraft:dirt"
+  },
+  "result": {
+    "id": "egg-generator:tier_1_egg_generator"
+  }
+}

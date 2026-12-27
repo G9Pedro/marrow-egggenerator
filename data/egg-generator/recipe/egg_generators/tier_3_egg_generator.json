@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "DWD",
+    "ETE",
+    "DWD"
+  ],
+  "key": {
+    "D": "minecraft:diamond",
+    "W": "minecraft:wheat_seeds",
+    "E": "minecraft:egg",
+    "T": "egg-generator:tier_2_egg_generator"
+  },
+  "result": {
+    "id": "egg-generator:tier_3_egg_generator"
+  }
+}

@@ -1,0 +1,107 @@
+namespace egggenerator
+
+// Client side: the small chicken inside each generator, spinning in tier 4.
+
+/// One generator near the player.
+@derive(Copy)
+pub struct Shown {
+    /// Block x.
+    pub x: i32
+    /// Block y.
+    pub y: i32
+    /// Block z.
+    pub z: i32
+}
+
+/// What the client knows.
+pub struct Client {
+    /// Dimension of the list.
+    pub dim: i32
+    /// Generators near the player.
+    pub shown: Vec<Shown>
+}
+
+priv fn client_new() -> std.Box<Client> { std.Box.new(Client { dim: 0i32, shown: Vec.new<Shown>() }) }
+
+priv fn claim_client() -> Option<marrow.StateLease<std.Box<Client>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<Client>>() { client_new() }
+}
+
+/// Takes one message of the server: the whole list.
+pub fn receive(mut c: Client, bytes: [u8]) {
+    let b: prim.ByteReader = prim.ByteReader.new(bytes)
+    let .Some(dim) = b.read_i32_le() else { return }
+    let .Some(n) = b.read_u16_le() else { return }
+    if n.to_u64() > MAX_SHOWN { return }
+    let next: Vec<Shown> = Vec.new<Shown>()
+    for _ in 0u32..n.to_u32() {
+        let .Some(x) = b.read_i32_le() else { return }
+        let .Some(y) = b.read_i32_le() else { return }
+        let .Some(z) = b.read_i32_le() else { return }
+        next.push(Shown { x: x, y: y, z: z })
+    }
+    c.dim = dim
+    c.shown = move next
+}
+
+/// Degrees to turn a chicken that faces south so it faces as the block does.
+pub fn facing_yaw(facing: str) -> f32 {
+    if facing == "west" { -90.0f32 } else if facing == "north" { -180.0f32 } else if facing == "east" { -270.0f32 } else { 0.0f32 }
+}
+
+/// Upstream's turn of a tier 4 chicken: 64 degrees each tick.
+pub fn spin(ns: u64) -> f32 {
+    // 64 degrees per 50 ms: a full turn every 281.25 ms.
+    let turn: u64 = 281_250_000u64
+    (ns % turn).to_f32() * 360.0f32 / turn.to_f32()
+}
+
+/// Takes the waiting messages of the server.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = claim_client() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    let buf: [u8; 3078] = [0u8; 3078]
+    for _ in 0u32..64u32 {
+        let .Some((_sender, len)) = marrow.Net.recv(channel(), mut buf) else { break }
+        if len <= 3078u32 { receive(mut v[0u64], buf[0u64..len.to_u64()]) }
+    }
+}
+
+/// Draws the chickens.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+    let .Some(lease) = claim_client() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    let count: u64 = v[0u64].shown.len()
+    if count == 0u64 || v[0u64].dim != marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID) { return }
+    let chicken: u64 = content.id_hash_full("minecraft:chicken")
+    let turn: f32 = spin(marrow.Core.monotonic_ns())
+    let empty: marrow.WorldEntityInstance = marrow.WorldEntityInstance {
+        type_hash: chicken, pos: [0.0f64; 3], yaw_deg: 0.0f32, pitch_deg: 0.0f32, scale: 0.5f32, flags: 0u32
+    }
+    let batch: [marrow.WorldEntityInstance; 64] = [empty; 64]
+    let used: u64 = 0u64
+    let name: [u8; 128] = [0u8; 128]
+    let facing: [u8; 8] = [0u8; 8]
+    for i in 0u64..count {
+        let g: Shown = v[0u64].shown[i]
+        let state: u32 = marrow.WorldRead.get_block(v[0u64].dim, g.x, g.y, g.z)
+        let n: i64 = marrow.WorldRead.block_state_name(state, mut name)
+        if n <= 0i64 || n > 128i64 { continue }
+        let tier: u32 = tier_of(std.text.from_utf8_lossy(name[0u64..n.to_u64()]))
+        if tier == 0u32 { continue }
+        let f: i32 = marrow.WorldRead.block_state_prop(state, "facing", mut facing)
+        let yaw: f32 = if f > 0i32 && f <= 8i32 { facing_yaw(std.text.from_utf8_lossy(facing[0u64..f.to_u64()])) } else { 0.0f32 }
+        let one: marrow.WorldEntityInstance = empty
+        one.pos = [g.x.to_f64() + 0.5f64, g.y.to_f64() + 0.315f64, g.z.to_f64() + 0.5f64]
+        one.yaw_deg = if tier == 4u32 { yaw - turn } else { yaw }
+        batch[used] = one
+        used += 1u64
+        if used == 64u64 {
+            let _ = marrow.Gpu.world_entity_draw(batch)
+            used = 0u64
+        }
+    }
+    if used > 0u64 { let _ = marrow.Gpu.world_entity_draw(batch[0u64..used]) }
+}

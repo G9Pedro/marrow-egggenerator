@@ -1,0 +1,206 @@
+namespace egggenerator
+
+priv const PLAYER: u32 = 1u32
+priv const AIR: u32 = 0u32
+priv const Y: i32 = 64i32
+
+priv fn state_of(tier: u32) -> u32 { 100u32 + tier }
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    let _ = marrow.sim_add_player(s, PLAYER, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 0.5f64 })
+    let none: [f32; 0] = []
+    marrow.sim_register_block_state(s, AIR, "minecraft:air", false, 0u32, 0.0f32, none)
+    for tier in 1u32..5u32 {
+        marrow.sim_register_block_state(s, state_of(tier), "egg-generator:${path_of(tier)}[facing=east]", true, 0u32, 3.0f32, none)
+        marrow.sim_set_block_state_prop(s, state_of(tier), "facing", .Some("east"))
+    }
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHost(s) } { on_world_load() }
+    s
+}
+
+priv fn close(move s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    marrow.sim_close(move s)
+}
+
+priv fn set(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, state: u32) {
+    provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(0i32, x, Y, 0i32, state) }
+}
+
+priv fn place(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, tier: u32) {
+    set(s, x, state_of(tier))
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 20u16
+    ev.x = x
+    ev.y = Y
+    ev.player_id = PLAYER
+    marrow.sim_set_event_context(s, ev)
+    provide { marrow.SimHost(s) } { on_block_place() }
+}
+
+priv fn committed(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32) {
+    let ev: marrow.BlockBreakCommittedEvent = marrow.BlockBreakCommittedEvent {
+        dim: 0i32, x: x, y: Y, z: 0i32, player_id: 0u32, state_id: state_of(4u32),
+        block_hash: content.id_hash_full("egg-generator:tier_4_egg_generator"), held_item_hash: 0u64,
+        held_meta_id: 0u32, flags: 0u32
+    }
+    provide { marrow.SimHost(s) } { on_block_break_committed(ev) }
+}
+
+priv fn ticks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: u32) {
+    for _ in 0u32..n {
+        provide { marrow.SimHost(s) } { on_server_tick() }
+    }
+}
+
+/// Takes up to `most` items from the generator at `x` through `face`, and returns how many came.
+priv fn pull(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, face: u8, most: u32) -> u32 {
+    marrow.sim_container_hopper_extract(s, 0i32, x, Y, 0i32, 0u16, face, most).count
+}
+
+/// Eggs dropped into the world.
+priv fn dropped(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> i64 {
+    let total: i64 = 0i64
+    let drops: Vec<marrow.SimDroppedItemEx> = marrow.sim_dropped_items_ex(s)
+    for i in 0u64..drops.len() {
+        assert drops[i].stack.key.bits == content.id_hash_full("minecraft:egg")
+        total += drops[i].stack.amount
+    }
+    total
+}
+
+test "each tier lays at upstream's rate: every 41, 31, 21 and 11 ticks" {
+    let s = world()
+    for tier in 1u32..5u32 {
+        place(s, tier.to_i32(), tier)
+    }
+    let waits: [u32; 4] = [41u32, 31u32, 21u32, 11u32]
+    let done: u32 = 0u32
+    // Tier 4 first: no egg one tick early, one egg on time.
+    for k in 0u32..4u32 {
+        let tier: u32 = 4u32 - k
+        ticks(s, waits[(tier - 1u32).to_u64()] - 1u32 - done)
+        assert pull(s, tier.to_i32(), prim.FACE_DOWN, 64u32) == 0u32
+        ticks(s, 1u32)
+        assert pull(s, tier.to_i32(), prim.FACE_DOWN, 64u32) == 1u32
+        done = waits[(tier - 1u32).to_u64()]
+    }
+    close(move s)
+}
+
+test "the stack stops at 16 and only a hopper below takes from it" {
+    let s = world()
+    place(s, 1i32, 4u32)
+    ticks(s, 11u32 * 40u32)
+    for face in 1u8..6u8 {
+        assert pull(s, 1i32, face, 64u32) == 0u32
+    }
+    assert marrow.sim_container_hopper_insert(s, 0i32, 1i32, Y, 0i32, 0u16, prim.FACE_DOWN,
+        content.id_hash_full("minecraft:egg"), 0u32, 1u32, 16u32) == 0u32
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 16u32
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 0u32
+    // And it goes on laying.
+    ticks(s, 11u32)
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 1u32
+    close(move s)
+}
+
+test "breaking drops the eggs inside exactly once, without those a hopper took" {
+    let s = world()
+    place(s, 1i32, 4u32)
+    ticks(s, 55u32)
+    assert pull(s, 1i32, prim.FACE_DOWN, 2u32) == 2u32
+    set(s, 1i32, AIR)
+    committed(s, 1i32)
+    committed(s, 1i32)
+    ticks(s, 40u32)
+    assert dropped(s) == 3i64
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 0u32
+    close(move s)
+}
+
+test "a block that went without an event is emptied once by the look at the world" {
+    let s = world()
+    place(s, 1i32, 4u32)
+    ticks(s, 22u32)
+    set(s, 1i32, AIR)
+    ticks(s, 40u32)
+    committed(s, 1i32)
+    assert dropped(s) == 2i64
+    close(move s)
+}
+
+test "nothing is laid in a chunk that is not loaded" {
+    let s = world()
+    place(s, 1i32, 4u32)
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, false)
+    ticks(s, 400u32)
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    ticks(s, 10u32)
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 0u32
+    ticks(s, 1u32)
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 1u32
+    close(move s)
+}
+
+test "eggs and the wait come back after the world is saved and loaded" {
+    let s = world()
+    place(s, 1i32, 1u32)
+    ticks(s, 41u32 * 3u32 + 30u32)
+    provide { marrow.SimHost(s) } {
+        on_world_save()
+        on_shutdown()
+        on_world_load()
+    }
+    ticks(s, 10u32)
+    // Three eggs, and the fourth after the 11 ticks that were left.
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 3u32
+    ticks(s, 1u32)
+    assert pull(s, 1i32, prim.FACE_DOWN, 64u32) == 1u32
+    close(move s)
+}
+
+test "the client gets the generators near it and turns the chickens to the front" {
+    let s = world()
+    place(s, 1i32, 1u32)
+    place(s, 200i32, 2u32)
+    let c: std.Box<Client> = std.Box.new(Client { dim: 9i32, shown: Vec.new<Shown>() })
+    let v: [Client] = std.Box.view_of_mut<Client>(mut c)
+    let w: prim.ByteWriter = prim.ByteWriter.new()
+    w.push_i32_le(0i32)
+    w.push_u16_le(1u16)
+    w.push_i32_le(7i32)
+    w.push_i32_le(64i32)
+    w.push_i32_le(-3i32)
+    let bytes: Vec<u8> = w.into_vec()
+    receive(mut v[0u64], bytes.view_of())
+    assert v[0u64].dim == 0i32 && v[0u64].shown.len() == 1u64 && v[0u64].shown[0u64].z == -3i32
+    // A cut message changes nothing.
+    receive(mut v[0u64], bytes.view_of()[0u64..10u64])
+    assert v[0u64].shown.len() == 1u64
+    let s2: Server = Server { generators: Vec.new<Generator>(), told: Vec.new<Told>(), loaded: true, dirty: false, tick: 0u64 }
+    for x in [1i32, 200i32] {
+        s2.generators.push(Generator { dim: 0i32, x: x, y: Y, z: 0i32, tier: 1u32, left: 0u32, eggs: 0u32, shown: false, seq: 0u64 })
+    }
+    let near: Vec<u8> = view_packet(s2, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 0.5f64 })
+    receive(mut v[0u64], near.view_of())
+    assert v[0u64].shown.len() == 1u64 && v[0u64].shown[0u64].x == 1i32
+    assert facing_yaw("south") == 0.0f32 && facing_yaw("west") == -90.0f32
+    assert facing_yaw("north") == -180.0f32 && facing_yaw("east") == -270.0f32
+    assert spin(0u64) == 0.0f32 && spin(140_625_000u64) == 180.0f32
+    close(move s)
+}
+
+test "the pack has four blocks a pickaxe mines and their items" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let .Ok(raw) = content.ContentPackBuilder.finish_checked(move b) else { assert false; return }
+    let r: [u8] = raw.view_of()
+    let .Ok(view) = content.ContentPackView.open(r) else { assert false; return }
+    assert view.count(content.TBL_BLOCK) == 4u32
+    assert view.count(content.TBL_ITEM) == 4u32
+    assert tier_of("egg-generator:tier_3_egg_generator[facing=north]") == 3u32
+    assert tier_of("egg-generator:tier_3_egg_generator_x") == 0u32
+}

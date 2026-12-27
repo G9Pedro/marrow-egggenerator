@@ -1,0 +1,81 @@
+namespace egggenerator
+
+// The four blocks and their items, and what the server and the client both know about them.
+
+/// Namespace of the content, which is upstream's mod id.
+pub const NS: str = "egg-generator"
+
+/// Number of tiers.
+pub const TIERS: u32 = 4u32
+
+/// Most eggs a generator holds: one stack.
+pub const MAX_EGGS: u32 = 16u32
+
+/// Upstream's generation time of a tier (`1..=4`) in ticks. A new egg comes one tick after the
+/// count reaches zero, so the time between eggs is this plus one, as upstream.
+pub fn generation_ticks(tier: u32) -> u32 {
+    let ticks: [u32; 4] = [40u32, 30u32, 20u32, 10u32]
+    ticks[(tier - 1u32).to_u64()]
+}
+
+/// Path of the block of a tier.
+pub fn path_of(tier: u32) -> str { "tier_${tier}_egg_generator" }
+
+/// The tier of a block name with or without its state, or `0` for another block.
+pub fn tier_of(name: str) -> u32 {
+    for tier in 1u32..5u32 {
+        let full: str = "$NS:${path_of(tier)}"
+        if name == full || name.starts_with("$full[") { return tier }
+    }
+    0u32
+}
+
+/// Network channel of the positions the clients draw chickens at.
+pub fn channel() -> u64 { content.id_hash_full("egg-generator:generators") }
+
+priv fn block_def(hardness: f32, blast: f32, tier: u8, color: u32) -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, hardness: hardness, blast_res: blast, light_level: 0u8,
+        min_tool_tier: tier, tool_kind_mask: content.TOOL_PICKAXE, render_layer: content.RENDER_CUTOUT,
+        flags: content.BLK_REQUIRES_TOOL, state_bits: content.STATE_FACING, model_id: 0u32, loot_table_id: 0u32,
+        map_color: color
+    }
+}
+
+/// Registers the blocks with the settings of the block each tier is named after, and their items
+/// behind the blast furnace in the functional blocks tab.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let tab: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, title_off: 0u32, title_len: 0u32,
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE, sort_order: 0u16, flags: 0u16
+    }
+    pack.add_creative_tab("minecraft", "functional_blocks", "", tab)
+    let defs: [content.BlockDef; 4] = [
+        block_def(5.0f32, 6.0f32, content.TOOL_TIER_STONE, 0xA7A7A7FFu32),
+        block_def(3.0f32, 6.0f32, content.TOOL_TIER_IRON, 0xFAEE4DFFu32),
+        block_def(5.0f32, 6.0f32, content.TOOL_TIER_IRON, 0x5CDBD5FFu32),
+        block_def(50.0f32, 1200.0f32, content.TOOL_TIER_DIAMOND, 0x191919FFu32),
+    ]
+    let after: str = "minecraft:blast_furnace"
+    for tier in 1u32..5u32 {
+        let path: str = path_of(tier)
+        pack.add_block_spec(NS, path, defs[(tier - 1u32).to_u64()].sound(
+            if tier == 4u32 { content.BlockSound.NetheriteBlock } else { content.BlockSound.Metal }))
+        pack.set_block_tint(NS, path, content.BLOCK_TINT_GRASS, 0u32)
+        let ex: content.BlockExtras = content.block_extras_default()
+        // Upstream's block has a block entity, which pistons cannot move.
+        ex.push_reaction = content.PUSH_IMMOVEABLE
+        let _: bool = pack.set_block_extras(NS, path, ex)
+        let item: content.ItemDef = content.ItemDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32, max_stack: 64u16, durability: 0u32,
+            rarity: content.RARITY_COMMON, category: content.ITEM_BLOCK_ITEM, attack_dmg: 0.0f32,
+            attack_speed: 0.0f32, mining_speed: 1.0f32, harvest_tier: 0u8, enchantability: 0u16,
+            armor_slot: content.ARMOR_NONE, armor_pts: 0.0f32, toughness: 0.0f32, knockback_res: 0.0f32,
+            energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32, flags: 0u32, block_id: 0u32, model_id: 0u32,
+            tab_id: 0u32
+        }
+        pack.add_item_in_tab(NS, path, item, "minecraft", "functional_blocks")
+        let _: bool = pack.add_item_tab_placement(NS, path, "minecraft", "functional_blocks", after)
+        after = "$NS:$path"
+    }
+}

@@ -1,0 +1,379 @@
+namespace egggenerator
+
+// Server side: the generators in the world, their eggs, hoppers and saving.
+
+const SAVE_MAGIC: u32 = 0x3147_4745u32
+/// Most generators read from a save.
+pub const MAX_GENERATORS: u32 = 65536u32
+/// Most generators told to one client.
+pub const MAX_SHOWN: u64 = 256u64
+/// Generators further from a player than this many blocks are not told to them.
+priv const VIEW: f64 = 64.0f64
+/// Ticks between two looks at what the players see and for blocks that are gone.
+pub const LOOK_TICKS: u64 = 10u64
+
+/// One placed generator.
+@derive(Copy)
+pub struct Generator {
+    /// Dimension id.
+    pub dim: i32
+    /// Block x.
+    pub x: i32
+    /// Block y.
+    pub y: i32
+    /// Block z.
+    pub z: i32
+    /// Tier, `1..=4`.
+    pub tier: u32
+    /// Ticks until the next egg.
+    pub left: u32
+    /// Eggs inside.
+    pub eggs: u32
+    /// The hopper slot shows the eggs.
+    pub shown: bool
+    /// Sequence number of the hopper slot.
+    pub seq: u64
+}
+
+/// What one player was last told.
+@derive(Copy)
+pub struct Told {
+    /// The player.
+    pub player: u32
+    /// Hash of the message.
+    pub hash: u64
+}
+
+/// What the server keeps.
+pub struct Server {
+    /// Every generator of the world.
+    pub generators: Vec<Generator>
+    /// What each player was told.
+    pub told: Vec<Told>
+    /// The save was read.
+    pub loaded: bool
+    /// Eggs or blocks changed since the last save.
+    pub dirty: bool
+    /// Server ticks since the world loaded.
+    pub tick: u64
+}
+
+priv fn server_new() -> std.Box<Server> {
+    std.Box.new(Server { generators: Vec.new<Generator>(), told: Vec.new<Told>(), loaded: false, dirty: false, tick: 0u64 })
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<Server>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<Server>>() { server_new() }
+}
+
+priv fn save_key() -> u64 { content.id_hash_full("egg-generator:generators") }
+
+priv fn egg() -> u64 { content.id_hash_full("minecraft:egg") }
+
+priv fn tier_at(dim: i32, x: i32, y: i32, z: i32) -> u32 needs { marrow.WorldRead } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.block_state_name(marrow.WorldRead.get_block(dim, x, y, z), mut buf)
+    if n <= 0i64 || n > 128i64 { return 0u32 }
+    tier_of(std.text.from_utf8_lossy(buf[0u64..n.to_u64()]))
+}
+
+priv fn find(s: Server, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0u64..s.generators.len() {
+        let g: Generator = s.generators[i]
+        if g.x == x && g.z == z && g.y == y && g.dim == dim { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts the eggs of one generator where a hopper under it can take them.
+priv fn show(mut g: Generator) needs { marrow.WorldWrite } {
+    let result: marrow.PublishedSlotResult = marrow.WorldWrite.container_publish_slot(g.dim, g.x, g.y, g.z,
+        marrow.PublishedSlotSpec {
+            slot: 0u16, insert_mask: 0u8, extract_mask: 1u8 << prim.FACE_DOWN, flags: 0u16, count: g.eggs,
+            limit: MAX_EGGS, item_hash: if g.eggs == 0u32 { 0u64 } else { egg() }, meta_id: 0u32,
+            filter_item_hash: 0u64, filter_meta_id: 0u32, expected_seq: g.seq
+        })
+    g.seq = result.seq
+    g.shown = result.status == marrow.PUBLISHED_SLOT_OK
+}
+
+/// Takes over what hoppers took since the last call.
+priv fn drain(mut s: Server) needs { marrow.WorldWrite } {
+    let out: [marrow.PublishedSlotDelta; 16] = [marrow.published_slot_delta_empty(); 16]
+    for _ in 0u32..256u32 {
+        let n: u32 = marrow.WorldWrite.container_drain_deltas(mut out)
+        for k in 0u64..n.to_u64() {
+            let d: marrow.PublishedSlotDelta = out[k]
+            if d.delta >= 0i32 { continue }
+            if find(s, d.dim, d.x, d.y, d.z) is .Some(i) {
+                let taken: u32 = (0i32 - d.delta).to_u32()
+                let g: Generator = s.generators[i]
+                g.eggs -= std.num.min(taken, g.eggs)
+                g.seq = d.seq
+                s.generators[i] = g
+                s.dirty = true
+            }
+        }
+        if n < 16u32 { break }
+    }
+}
+
+/// Drops the eggs of a generator whose block is gone and forgets it.
+priv fn remove(mut s: Server, i: u64) needs { marrow.WorldWrite } {
+    let g: Generator = s.generators[i]
+    let _: bool = marrow.WorldWrite.container_unpublish(g.dim, g.x, g.y, g.z, marrow.PUBLISHED_SLOT_ALL)
+    if g.eggs > 0u32 {
+        let at: marrow.Vec3d = marrow.Vec3d { x: g.x.to_f64() + 0.5f64, y: g.y.to_f64() + 0.5f64, z: g.z.to_f64() + 0.5f64 }
+        let _: bool = marrow.WorldWrite.drop_item_ex(g.dim, at, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 },
+            marrow.StackHandle { key: resource.key_from_bits(egg()), amount: g.eggs.to_i64(), aux_val: 0u64 }, 10i32)
+    }
+    let last: u64 = s.generators.len() - 1u64
+    s.generators[i] = s.generators[last]
+    let _ = s.generators.pop() catch { std.NotFound { .. } => g }
+    s.dirty = true
+}
+
+/// Writes all generators to the world save.
+priv fn save(mut s: Server) needs { marrow.Save } {
+    // Never write over a save that could not be read.
+    if !s.loaded { return }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + s.generators.len() * 28u64)
+    w.push_u32_le(SAVE_MAGIC)
+    w.push_u32_le(s.generators.len().to_u32())
+    for i in 0u64..s.generators.len() {
+        let g: Generator = s.generators[i]
+        w.push_i32_le(g.dim)
+        w.push_i32_le(g.x)
+        w.push_i32_le(g.y)
+        w.push_i32_le(g.z)
+        w.push_u32_le(g.tier)
+        w.push_u32_le(g.left)
+        w.push_u32_le(g.eggs)
+    }
+    let bytes: Vec<u8> = w.into_vec()
+    if marrow.Save.save_blob(save_key(), bytes.view_of()) { s.dirty = false }
+}
+
+priv fn read(mut b: prim.ByteReader) -> Option<Generator> {
+    let g: Generator = Generator {
+        dim: b.read_i32_le()?, x: b.read_i32_le()?, y: b.read_i32_le()?, z: b.read_i32_le()?,
+        tier: b.read_u32_le()?, left: b.read_u32_le()?, eggs: b.read_u32_le()?, shown: false, seq: 0u64
+    }
+    if g.tier < 1u32 || g.tier > TIERS || g.left > generation_ticks(g.tier) || g.eggs > MAX_EGGS { return .None }
+    .Some(g)
+}
+
+/// Reads the saved generators once per world. A save that cannot be read is left alone: nothing
+/// loads and nothing is written over it.
+priv fn load(mut s: Server) needs { marrow.Save } {
+    if s.loaded { return }
+    let none: [u8; 1] = [0u8]
+    let n: i64 = marrow.Save.load_blob(save_key(), mut none[0u64..0u64])
+    // `-1` says there is no save.
+    if n == -1i64 || n == 0i64 {
+        s.loaded = true
+        return
+    }
+    if n < 8i64 || n > 8i64 + MAX_GENERATORS.to_i64() * 28i64 { return }
+    let bytes: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    if marrow.Save.load_blob(save_key(), mut bytes.view_of_mut()) != n { return }
+    let b: prim.ByteReader = prim.ByteReader.new(bytes.view_of())
+    if !(b.read_u32_le() is .Some(magic)) || magic != SAVE_MAGIC { return }
+    let .Some(total) = b.read_u32_le() else { return }
+    if total > MAX_GENERATORS { return }
+    let found: Vec<Generator> = Vec.new<Generator>()
+    for _ in 0u32..total {
+        let .Some(g) = read(mut b) else { return }
+        found.push(g)
+    }
+    s.generators = move found
+    s.loaded = true
+}
+
+/// One tick of every generator in a loaded chunk.
+priv fn count(mut s: Server) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0u64..s.generators.len() {
+        let g: Generator = s.generators[i]
+        if !marrow.WorldRead.is_loaded(g.dim, g.x >> 4i32, g.z >> 4i32) {
+            // The hopper slot goes with its chunk.
+            g.shown = false
+            g.seq = 0u64
+            s.generators[i] = g
+            continue
+        }
+        if g.left > 0u32 {
+            g.left -= 1u32
+        } else {
+            g.left = generation_ticks(g.tier)
+            if g.eggs < MAX_EGGS {
+                g.eggs += 1u32
+                g.shown = false
+                s.dirty = true
+            }
+        }
+        if !g.shown { show(mut g) }
+        s.generators[i] = g
+    }
+}
+
+/// Removes generators whose block went without an event.
+priv fn sweep(mut s: Server) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // Backwards, because removing moves the last one into the gap.
+    let i: u64 = s.generators.len()
+    while i > 0u64 {
+        i -= 1u64
+        let g: Generator = s.generators[i]
+        if marrow.WorldRead.is_loaded(g.dim, g.x >> 4i32, g.z >> 4i32) && tier_at(g.dim, g.x, g.y, g.z) == 0u32 {
+            remove(mut s, i)
+        }
+    }
+}
+
+/// The generators a player can see: dimension, number, then each position.
+pub fn view_packet(s: Server, dim: i32, eye: marrow.Vec3d) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.new()
+    let n: u64 = 0u64
+    for i in 0u64..s.generators.len() {
+        if n == MAX_SHOWN { break }
+        let g: Generator = s.generators[i]
+        let dx: f64 = g.x.to_f64() - eye.x
+        let dz: f64 = g.z.to_f64() - eye.z
+        if g.dim != dim || dx * dx + dz * dz > VIEW * VIEW { continue }
+        w.push_i32_le(g.x)
+        w.push_i32_le(g.y)
+        w.push_i32_le(g.z)
+        n += 1u64
+    }
+    let body: Vec<u8> = w.into_vec()
+    let out: prim.ByteWriter = prim.ByteWriter.with_capacity(6u64 + body.len())
+    out.push_i32_le(dim)
+    out.push_u16_le(n.to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Tells each player whose view changed.
+priv fn tell(mut s: Server) needs { marrow.WorldRead, marrow.Net } {
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u64 = std.num.min(marrow.WorldRead.player_list(mut ids).to_u64(), 256u64)
+    let told: Vec<Told> = Vec.new<Told>()
+    for k in 0u64..n {
+        let player: u32 = ids[k]
+        let bytes: Vec<u8> = view_packet(s, marrow.WorldRead.player_dim(player), marrow.WorldRead.player_pos(player))
+        let hash: u64 = std.hash.xxh64(bytes.view_of(), 0u64)
+        let same: bool = false
+        for j in 0u64..s.told.len() {
+            if s.told[j].player == player && s.told[j].hash == hash { same = true }
+        }
+        if !same {
+            let _ = marrow.Net.send_player(player, channel(), bytes.view_of())
+        }
+        told.push(Told { player: player, hash: hash })
+    }
+    s.told = move told
+}
+
+/// A generator was placed.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let tier: u32 = tier_at(ev.dim, ev.x, ev.y, ev.z)
+    if tier == 0u32 { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+    let fresh: Generator = Generator {
+        dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, tier: tier, left: generation_ticks(tier), eggs: 0u32,
+        shown: false, seq: 0u64
+    }
+    if find(v[0u64], ev.dim, ev.x, ev.y, ev.z) is .Some(i) {
+        // Another tier set over it keeps the eggs.
+        let g: Generator = v[0u64].generators[i]
+        if g.tier != tier {
+            g.tier = tier
+            g.left = fresh.left
+            v[0u64].generators[i] = g
+        }
+    } else {
+        v[0u64].generators.push(fresh)
+    }
+    v[0u64].dirty = true
+}
+
+/// A generator is really gone, by a player, an explosion or a command.
+pub fn on_block_break_committed(ev: marrow.BlockBreakCommittedEvent) needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+    if find(v[0u64], ev.dim, ev.x, ev.y, ev.z).is_none() { return }
+    // First what a hopper already took, so it is not dropped again.
+    drain(mut v[0u64])
+    if find(v[0u64], ev.dim, ev.x, ev.y, ev.z) is .Some(i) {
+        remove(mut v[0u64], i)
+        save(mut v[0u64])
+    }
+}
+
+/// Makes the eggs.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+    v[0u64].tick += 1u64
+    let look: bool = v[0u64].tick % LOOK_TICKS == 0u64
+    if v[0u64].generators.len() == 0u64 {
+        // Clients may still show the last one.
+        if look && v[0u64].told.len() > 0u64 { tell(mut v[0u64]) }
+        return
+    }
+    drain(mut v[0u64])
+    count(mut v[0u64])
+    if look {
+        sweep(mut v[0u64])
+        tell(mut v[0u64])
+    }
+    if v[0u64].dirty && v[0u64].tick % 20u64 == 0u64 { save(mut v[0u64]) }
+}
+
+/// Reads the generators of the world.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    marrow.state_drop_server<std.Box<Server>>()
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    load(mut v[0u64])
+}
+
+/// Saves eggs and waits with the world.
+pub fn on_world_save() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if v[0u64].loaded {
+        drain(mut v[0u64])
+        save(mut v[0u64])
+    }
+}
+
+/// A new player starts with an empty view, whatever their game showed before.
+pub fn on_player_join() needs { marrow.Core, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let empty: [u8; 6] = [0u8; 6]
+    let _ = marrow.Net.send_player(ev.player_id, channel(), empty)
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    let i: u64 = 0u64
+    while i < v[0u64].told.len() {
+        if v[0u64].told[i].player == ev.player_id { v[0u64].told[i].hash = 0u64 }
+        i += 1u64
+    }
+}
+
+/// Forgets both sides.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<Server>>()
+    marrow.state_drop_client<std.Box<Client>>()
+}

@@ -1,0 +1,21 @@
+// Unofficial Marrow port of Egg Generator (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "egggenerator"
+    name: "Egg Generator (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Four tiers of blocks that make eggs for a hopper. Unofficial Marrow port of Egg Generator."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "OffsetMonkey538 (OffsetMods538, upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-egggenerator"
+    homepage: "https://github.com/G9Pedro/marrow-egggenerator"
+    issues: "https://github.com/G9Pedro/marrow-egggenerator/issues"
+    icon: "assets/egg-generator/icon.png"
+    namespaces: ["egg-generator"]
+    caps: [.WorldRead, .WorldWrite, .Save, .Net, .Render]
+    hooks: [.BlockPlace, .BlockBreakCommitted, .ServerTick, .WorldLoad, .WorldSave, .PlayerJoin, .NetS2c, .WorldRenderInstanced, .Shutdown]
+    deps: []
+}
